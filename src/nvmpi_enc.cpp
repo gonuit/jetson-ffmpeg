@@ -45,7 +45,13 @@ struct nvmpictx
 	uint32_t num_reference_frames;
 	uint32_t vbv_buffer_size; //virtual buffer size of the encoder
 	uint32_t packets_num;
+	uint32_t packet_size; //size of one capture plane buffer in bytes
+	uint32_t qp_i;
+	uint32_t qp_p;
+	uint32_t qp_b;
 
+	bool constant_qp; //rate control off, frames coded with qp_i/qp_p/qp_b
+	bool two_pass_cbr;
 	bool insert_sps_pps_at_idr;
 	bool max_perf; //enable max performance mode
 	bool enable_extended_colorformat;
@@ -137,10 +143,21 @@ static bool encoder_capture_plane_dq_callback(struct v4l2_buffer *v4l2_buf, NvBu
 		pkt->pts = (v4l2_buf->timestamp.tv_usec % 1000000) + (v4l2_buf->timestamp.tv_sec * 1000000UL);
 		//AV_PKT_FLAG_KEY 0x0001. if current packet is keyframe then enc_metadata.KeyFrame should be 0x1, so it should be OK to just assign value
 		pkt->flags = enc_metadata.KeyFrame;
-		pkt->payload_size = buffer->planes[0].bytesused;
-		memcpy(pkt->payload, buffer->planes[0].data, pkt->payload_size);
+		if(buffer->planes[0].bytesused > ctx->packet_size)
+		{
+			//cannot happen while the driver honours the capture plane format;
+			//never write past the packet the consumer allocated
+			fprintf(stderr, "[libnvmpi][E]: encoded frame of %u bytes exceeds the %u byte packet, dropping it.\n",
+				buffer->planes[0].bytesused, ctx->packet_size);
+			ctx->pktPool->qEmptyBuf(pkt);
+		}
+		else
+		{
+			pkt->payload_size = buffer->planes[0].bytesused;
+			memcpy(pkt->payload, buffer->planes[0].data, pkt->payload_size);
 
-		ctx->pktPool->qFilledBuf(pkt);
+			ctx->pktPool->qFilledBuf(pkt);
+		}
 	}
 
 	if (ctx->enc->capture_plane.qBuffer(*v4l2_buf, NULL) < 0)
@@ -250,6 +267,49 @@ static nvmpictx* nvmpi_enc_create_fail(nvmpictx* ctx)
 	return NULL;
 }
 
+#ifdef V4L2_CID_MPEG_VIDEOENC_H265_LEVEL
+//level as 10 * the level number (51 = 5.1) to the encoder's H.265 level.
+//returns false for a level the encoder does not know
+static bool nvmpi_enc_h265_level(unsigned int level, bool high_tier, uint32_t* v4l2_level)
+{
+	switch(level)
+	{
+		case 10: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_1_0_MAIN_TIER; break;
+		case 20: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_2_0_MAIN_TIER; break;
+		case 21: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_2_1_MAIN_TIER; break;
+		case 30: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_3_0_MAIN_TIER; break;
+		case 31: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_3_1_MAIN_TIER; break;
+		case 40: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_4_0_MAIN_TIER; break;
+		case 41: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_4_1_MAIN_TIER; break;
+		case 50: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_5_0_MAIN_TIER; break;
+		case 51: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_5_1_MAIN_TIER; break;
+		case 52: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_5_2_MAIN_TIER; break;
+		case 60: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_6_0_MAIN_TIER; break;
+		case 61: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_6_1_MAIN_TIER; break;
+		case 62: *v4l2_level = V4L2_MPEG_VIDEO_H265_LEVEL_6_2_MAIN_TIER; break;
+		default: return false;
+	}
+	//the enum lists every level as MAIN_TIER followed by HIGH_TIER
+	if(high_tier) *v4l2_level += 1;
+	return true;
+}
+#endif
+
+//setOutputPlaneFormat with the colorspace where the Multimedia API has that
+//parameter; older releases only take the format and signal no colour
+template<typename ENC>
+static auto nvmpi_enc_set_output_format(ENC* enc, uint32_t pixfmt, uint32_t width, uint32_t height, enum v4l2_colorspace cs, int)
+	-> decltype(enc->setOutputPlaneFormat(pixfmt, width, height, cs))
+{
+	return enc->setOutputPlaneFormat(pixfmt, width, height, cs);
+}
+
+template<typename ENC>
+static int nvmpi_enc_set_output_format(ENC* enc, uint32_t pixfmt, uint32_t width, uint32_t height, enum v4l2_colorspace, long)
+{
+	return enc->setOutputPlaneFormat(pixfmt, width, height);
+}
+
 #define ENC_CHECK(condition, message)                        \
 	if (condition)                                       \
 {                                                            \
@@ -269,6 +329,12 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 	ctx->height=param->height;
 	ctx->enableLossless=false;
 	ctx->bitrate=param->bitrate;
+	ctx->peak_bitrate=param->peak_bitrate;
+	ctx->constant_qp=false;
+	ctx->two_pass_cbr=(param->two_pass_cbr!=0);
+	ctx->qp_i=param->qp_i;
+	ctx->qp_p=param->qp_p;
+	ctx->qp_b=param->qp_b;
 	ctx->ratecontrol = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;	
 	ctx->idr_interval = param->idr_interval;
 	ctx->fps_n = param->fps_n;
@@ -295,7 +361,12 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 	ctx->max_perf = true; //TODO invistigate why encoder is slow without max_perf even with MAXN power mode
 	ctx->vbv_buffer_size = param->vbv_buffer_size;
 	
-	switch(param->profile)
+	if(param->codingType==NV_VIDEO_CodingHEVC)
+	{
+		//FF_PROFILE_HEVC_MAIN 1, FF_PROFILE_HEVC_MAIN_10 2
+		ctx->profile=(param->profile==2)?V4L2_MPEG_VIDEO_H265_PROFILE_MAIN10:V4L2_MPEG_VIDEO_H265_PROFILE_MAIN;
+	}
+	else switch(param->profile)
 	{
 		case 77://FF_PROFILE_H264_MAIN
 			ctx->profile=V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
@@ -389,6 +460,9 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 	if(param->mode_vbr)
 		ctx->ratecontrol=V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
 
+	if(param->mode_cqp)
+		ctx->constant_qp=true;
+
 	if(param->codingType==NV_VIDEO_CodingH264)
 	{
 		ctx->encoder_pixfmt=V4L2_PIX_FMT_H264;
@@ -412,9 +486,30 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 	}
 	ENC_CHECK(!ctx->enc, "Could not create encoder");
 
-	ret = ctx->enc->setCapturePlaneFormat(ctx->encoder_pixfmt, ctx->width,ctx->height, NVMPI_ENC_CHUNK_SIZE);
+	//a coded picture can need more than the 2 MB of 01_video_encode (a 24 MP
+	//intra frame at a low QP does); one raw picture bounds it
+	{
+		uint64_t raw_size = (uint64_t)ctx->width * ctx->height * 3 / 2;
+		if(param->inputPixFormat==NV_PIX_P010) raw_size *= 2;
+		if(param->enableLossless) raw_size *= 2; //YUV444
+		ENC_CHECK(raw_size > UINT32_MAX, "Picture too large for the capture plane");
+		ctx->packet_size = raw_size > NVMPI_ENC_CHUNK_SIZE ? (uint32_t)raw_size : NVMPI_ENC_CHUNK_SIZE;
+	}
 
-	ENC_CHECK(ret < 0, "Could not set output plane format");
+	ret = ctx->enc->setCapturePlaneFormat(ctx->encoder_pixfmt, ctx->width,ctx->height, ctx->packet_size);
+
+	ENC_CHECK(ret < 0, "Could not set capture plane format");
+
+	{
+		//the driver may adjust the size; packets must hold what it delivers
+		struct v4l2_format format;
+		memset(&format, 0, sizeof(format));
+		format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		ret = ctx->enc->capture_plane.getFormat(format);
+		ENC_CHECK(ret < 0, "Could not get capture plane format");
+		if(format.fmt.pix_mp.plane_fmt[0].sizeimage > ctx->packet_size)
+			ctx->packet_size = format.fmt.pix_mp.plane_fmt[0].sizeimage;
+	}
 
 #ifdef V4L2_CID_MPEG_VIDEOENC_AV1_HEADERS_WITH_FRAME
 	if(param->codingType==NV_VIDEO_CodingAV1)
@@ -437,15 +532,7 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 	}
 #endif
 
-	switch (ctx->profile)
-	{
-		case V4L2_MPEG_VIDEO_H265_PROFILE_MAIN10:
-			ctx->raw_pixfmt = V4L2_PIX_FMT_P010M;
-			break;
-		case V4L2_MPEG_VIDEO_H265_PROFILE_MAIN:
-		default:
-			ctx->raw_pixfmt = V4L2_PIX_FMT_YUV420M;
-	}
+	ctx->raw_pixfmt = V4L2_PIX_FMT_YUV420M;
 
 	//10-bit input implies HEVC Main 10 (the only 10-bit-capable codec of the
 	//encoder: see the format table in v4l2_nv_extensions.h; AV1 is 8-bit only)
@@ -454,6 +541,8 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 		ctx->profile = V4L2_MPEG_VIDEO_H265_PROFILE_MAIN10;
 		ctx->raw_pixfmt = V4L2_PIX_FMT_P010M;
 	}
+	ENC_CHECK(param->codingType==NV_VIDEO_CodingHEVC && ctx->profile==V4L2_MPEG_VIDEO_H265_PROFILE_MAIN10 &&
+		ctx->raw_pixfmt != V4L2_PIX_FMT_P010M, "HEVC Main 10 requires 10-bit (P010) input");
 
 	//zero-copy dmabuf input: raw frames are external NV12/P010 surfaces queued by fd
 	if(param->useDmabufInput)
@@ -475,14 +564,39 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 #endif
 	}
 
+	//colour description of the raw frames, written to the VUI below
+	bool signal_colour = false;
+	enum v4l2_colorspace colorspace = V4L2_COLORSPACE_SMPTE170M; //the API's default
+	if(param->codingType==NV_VIDEO_CodingH264 || param->codingType==NV_VIDEO_CodingHEVC)
+	{
+		switch(param->colorspace)
+		{
+			case NV_COLORSPACE_BT601:
+				signal_colour = true;
+				break;
+			case NV_COLORSPACE_BT709:
+				colorspace = V4L2_COLORSPACE_REC709;
+				signal_colour = true;
+				break;
+			case NV_COLORSPACE_BT2020:
+				//01_video_encode: BT.2020 is only supported for 10-bit input
+				ENC_CHECK(ctx->raw_pixfmt != V4L2_PIX_FMT_P010M, "BT.2020 requires 10-bit (P010) input");
+				colorspace = V4L2_COLORSPACE_BT2020;
+				signal_colour = true;
+				break;
+			default:
+				break;
+		}
+	}
+
 	if (ctx->enableLossless && param->codingType == NV_VIDEO_CodingH264)
 	{
 		ctx->profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE;
-		ret = ctx->enc->setOutputPlaneFormat(V4L2_PIX_FMT_YUV444M, ctx->width,ctx->height);
+		ret = nvmpi_enc_set_output_format(ctx->enc, V4L2_PIX_FMT_YUV444M, ctx->width, ctx->height, colorspace, 0);
 	}
 	else
 	{
-		ret = ctx->enc->setOutputPlaneFormat(ctx->raw_pixfmt, ctx->width,ctx->height);
+		ret = nvmpi_enc_set_output_format(ctx->enc, ctx->raw_pixfmt, ctx->width, ctx->height, colorspace, 0);
 	}
 
 	ENC_CHECK(ret < 0, "Could not set output plane format");
@@ -524,6 +638,19 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 		ret = ctx->enc->setLevel(ctx->level);
 		ENC_CHECK(ret < 0, "Could not set encoder level");
 	}
+	else if(param->codingType== NV_VIDEO_CodingHEVC && param->level)
+	{
+		//level 0: left to the encoder, which derives it from the stream
+#ifdef V4L2_CID_MPEG_VIDEOENC_H265_LEVEL
+		uint32_t h265_level;
+		ENC_CHECK(!nvmpi_enc_h265_level(param->level, param->level_high_tier != 0, &h265_level),
+			"Unknown H.265 level");
+		ret = ctx->enc->setLevel(h265_level);
+		ENC_CHECK(ret < 0, "Could not set encoder level");
+#else
+		ENC_CHECK(true, "This Multimedia API cannot set the H.265 level");
+#endif
+	}
 
 
 	if (ctx->enableLossless)
@@ -531,6 +658,31 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 		ret = ctx->enc->setConstantQp(0);
 		ENC_CHECK(ret < 0, "Could not set encoder constant qp=0");
 
+	}
+	else if (ctx->constant_qp)
+	{
+		ENC_CHECK(param->codingType != NV_VIDEO_CodingH264 && param->codingType != NV_VIDEO_CodingHEVC,
+			"Constant QP is available for H.264 and H.265 only");
+		//H.264 / H.265 QP range of 8-bit video; 10-bit H.265 has the same
+		//range in this API (v4l2_ctrl_video_qp_range, sMaxQp of 01_video_encode)
+		ENC_CHECK(ctx->qp_i > 51 || ctx->qp_p > 51 || ctx->qp_b > 51, "Constant QP out of range 0-51");
+#ifdef V4L2_CID_MPEG_VIDEOENC_INIT_FRAME_QP
+		//01_video_encode order: the frame QPs, then rate control off
+		ret = ctx->enc->setInitQP(ctx->qp_i, ctx->qp_p, ctx->qp_b);
+		ENC_CHECK(ret < 0, "Could not set encoder frame QPs");
+
+		ret = ctx->enc->setConstantQp(false);
+		ENC_CHECK(ret < 0, "Could not disable encoder rate control");
+#ifdef V4L2_CID_MPEG_VIDEOENC_CUDA_CONSTQP
+		if(ctx->enc->isGPUEnabled())
+		{
+			ret = ctx->enc->setCudaConstantQp(ctx->qp_i, ctx->qp_p, ctx->qp_b);
+			ENC_CHECK(ret < 0, "Could not set encoder constant QP");
+		}
+#endif
+#else
+		ENC_CHECK(true, "This Multimedia API cannot set the frame QPs");
+#endif
 	}
 	else
 	{
@@ -547,6 +699,18 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 				peak_bitrate = ctx->peak_bitrate;
 			ret = ctx->enc->setPeakBitrate(peak_bitrate);
 			ENC_CHECK(ret < 0, "Could not set encoder peak bitrate");
+		}
+	}
+
+	if(signal_colour)
+	{
+		ret = ctx->enc->setInsertVuiEnabled(true);
+		ENC_CHECK(ret < 0, "Could not set insertVUI");
+		//v4l2_nv_extensions.h: only after V4L2_CID_MPEG_VIDEOENC_INSERT_VUI
+		if(param->full_range)
+		{
+			ret = ctx->enc->setExtendedColorFormat(true);
+			ENC_CHECK(ret < 0, "Could not set extended color format");
 		}
 	}
 
@@ -585,6 +749,18 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 
 	ret = ctx->enc->setFrameRate(ctx->fps_n, ctx->fps_d);
 	ENC_CHECK(ret < 0, "Could not set framerate");
+
+	if(ctx->two_pass_cbr)
+	{
+		ENC_CHECK(ctx->enableLossless || ctx->constant_qp || ctx->ratecontrol != V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
+			"Two-pass rate control requires constant bitrate mode");
+#ifdef V4L2_CID_MPEG_VIDEOENC_TWO_PASS_CBR
+		ret = ctx->enc->enableTwoPassCBR();
+		ENC_CHECK(ret < 0, "Could not enable two pass CBR");
+#else
+		ENC_CHECK(true, "This Multimedia API has no two-pass rate control");
+#endif
+	}
 	
 	//ret = ctx->enc->output_plane.setupPlane(V4L2_MEMORY_USERPTR, ctx->packets_num, false, true);
 	if(ctx->dmabuf_input)
@@ -935,6 +1111,11 @@ int nvmpi_encoder_put_frame(nvmpictx* ctx,nvFrame* frame)
 	TEST_ERROR(ret < 0, "Error while queueing buffer at output plane", ret);
 
 	return 0;
+}
+
+unsigned long nvmpi_encoder_get_packet_size(nvmpictx* ctx)
+{
+	return ctx->packet_size;
 }
 
 int nvmpi_encoder_dqEmptyPacket(nvmpictx* ctx,nvPacket** packet)

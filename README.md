@@ -32,6 +32,7 @@ This library provides the ability to use hardware acceleration for video encodin
 | JetPack 6.0.x | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | JetPack 6.1.x | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | JetPack 6.2.x | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| JetPack 7.2.x | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :large_orange_diamond: | :white_check_mark: | :large_blue_circle: | :large_blue_circle: |
 
 ### FFmpeg support list
 
@@ -49,6 +50,7 @@ This library provides the ability to use hardware acceleration for video encodin
 ### Supports Encoding
   - H.264/AVC (ffmpeg codec name: h264_nvmpi)
   - H.265/HEVC (ffmpeg codec name: hevc_nvmpi)
+  - AV1 (ffmpeg codec name: av1_nvmpi)
   
 ### Other Features
   - Hardware accelerated (VIC) crop, scaling, rotation and mirroring during decoding
@@ -67,7 +69,7 @@ This library provides the ability to use hardware acceleration for video encodin
 
 Cmake options:
   - -DJETSON_MULTIMEDIA_API_DIR=<path_to_dir> Path to custom Jetson Multimedia API headers and common sources directory. Default: /usr/src/jetson_multimedia_api.
-  - -DJETSON_MULTIMEDIA_LIB_DIR=<path_to_dir> Path to custom Jetson Multimedia libraries directory. Default: /usr/lib/aarch64-linux-gnu/tegra.
+  - -DJETSON_MULTIMEDIA_LIB_DIR=<path_to_dir> Path to custom Jetson Multimedia libraries directory. Default: /usr/lib/aarch64-linux-gnu/nvidia where it holds libnvv4l2.so (JetPack 7), else /usr/lib/aarch64-linux-gnu/tegra.
   - -DCUDA_INCLUDE_DIR=<path_to_dir> Path to custom CUDA headers directory. Default: /usr/local/cuda/include.
   - -DCUDA_LIB_DIR=<path_to_dir> Path to custom CUDA libraries directory. Default: /usr/local/cuda/lib64.
   - -DWITH_STUBS=[ON/OFF] Build nvmpi library and link stubs instead of original libraries. Default: OFF. Could be user to create automated builds or Docker images. See https://github.com/Keylost/jetson-ffmpeg/pull/9 for details and script example.
@@ -118,6 +120,41 @@ last — so `-resize 1280x720 -rotate 90` produces a 720x1280 output.
 **Transcode h264 to h265 video example**
 
     ffmpeg -c:v h264_nvmpi -i <input.mp4> -c:v hevc_nvmpi <output.mp4>
+
+**Encoder options**
+
+`ffmpeg -h encoder=hevc_nvmpi` lists them. Every option maps onto one
+documented call of the Jetson Multimedia API's `NvVideoEncoder`.
+
+| Option | Codecs | Values (default) | NvVideoEncoder |
+| ------ | ------ | ---------------- | -------------- |
+| `-rc` | all | `cbr`, `vbr`; `cqp` for h264 / hevc (cbr) | `setRateControlMode`; `cqp`: `setConstantQp(false)` = rate control off |
+| `-qp` | h264, hevc | 0-51: QP of every frame; implies `-rc cqp` | `setInitQP` |
+| `-qp_i`, `-qp_p`, `-qp_b` | h264, hevc | 0-51: QP per frame type (`-qp`) | `setInitQP` |
+| `-b:v`, `-maxrate`, `-bufsize` | all | bitrate (2M), VBR peak (1.2 x bitrate), virtual buffer | `setBitrate`, `setPeakBitrate`, `setVirtualBufferSize` |
+| `-twopass` | h264, hevc | 0 / 1 (0); with `-rc cbr` only | `enableTwoPassCBR` |
+| `-qmin`, `-qmax` | all | QP range of the rate control | `setQpRange` |
+| `-preset` | all | `ultrafast`, `fast`, `medium`, `slow` (medium) | `setHWPresetType` |
+| `-profile` | h264: `baseline`, `main`, `high` (main); hevc: `main`, `main10` (by input: `p010le` = main10) | | `setProfile` |
+| `-level` | h264: 1.0-5.1 (5.1); hevc: 1.0-6.2 (auto = chosen by the encoder) | | `setLevel` |
+| `-tier` | hevc | `main`, `high` (main); applies with `-level` | `setLevel` |
+| `-g` | all | GOP size (50) | `setIDRInterval`, `setIFrameInterval` |
+| `-refs`, `-bf` | all; `-bf` h264 only | reference frames, B frames (encoder's default, 0) | `setNumReferenceFrames`, `setNumBFrames` |
+| `-colorspace`, `-color_range` | h264, hevc | `bt709`, `smpte170m` / `bt470bg`, `bt2020nc` (10-bit only); `tv`, `pc` | `setOutputPlaneFormat` colorspace, `setInsertVuiEnabled`, `setExtendedColorFormat` |
+| `-num_capture_buffers`, `-packet_pool_size` | all | 1-32 (10) | buffers of the capture plane / packets held for the caller |
+
+Constant QP example (HEVC, one QP for I frames and one for P frames):
+
+    ffmpeg -i <input.mp4> -c:v hevc_nvmpi -rc cqp -qp_i 20 -qp_p 25 -qp_b 25 -preset slow <output.mp4>
+
+The colour description is written to the stream's VUI only when
+`-colorspace` is given (the encoder derives primaries and transfer from it);
+`-color_primaries` / `-color_trc` reach the container alone.
+
+A coded picture is not limited to 2 MB any more: the encoder's output
+buffers are sized by the picture (one raw frame), so large pictures at a low
+QP (24 MP stills as HEVC) are delivered whole. Users of the library allocate
+packets of `nvmpi_encoder_get_packet_size()` bytes.
 
 **Zero-copy encoder input from Vulkan / DRM PRIME (ffmpeg 8+)**
 

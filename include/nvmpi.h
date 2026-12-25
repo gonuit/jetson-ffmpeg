@@ -3,8 +3,11 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
-//Maximum size of the encoded buffers on the capture plane in bytes 
-#define NVMPI_ENC_CHUNK_SIZE 2*1024*1024
+//Smallest size of the encoded buffers on the capture plane in bytes (the
+//size 01_video_encode requests). The encoder asks for the size of one raw
+//picture when that is larger; packets handed to the encoder must hold
+//nvmpi_encoder_get_packet_size() bytes
+#define NVMPI_ENC_CHUNK_SIZE (2*1024*1024)
 
 typedef struct nvmpictx nvmpictx;
 
@@ -24,6 +27,14 @@ typedef enum {
 	NV_VIDEO_CodingHEVC,               /**< H.265/HEVC */
 	NV_VIDEO_CodingAV1,                /**< AV1 */
 } nvCodingType;
+
+//colour description written to the stream's VUI (H.264/HEVC)
+typedef enum {
+	NV_COLORSPACE_UNSET = 0,   /**< nothing signalled (the encoder's default) */
+	NV_COLORSPACE_BT601,
+	NV_COLORSPACE_BT709,
+	NV_COLORSPACE_BT2020,      /**< 10-bit input only */
+} nvColorSpace;
 
 typedef struct _NVSIZE{
 	unsigned int width;
@@ -76,6 +87,20 @@ typedef struct _NVENCPARAM{
 	//non-zero: raw frames arrive via nvmpi_encoder_put_dmabuf. NV12, or P010
 	//when inputPixFormat is NV_PIX_P010 (HEVC Main 10 only)
 	char useDmabufInput;
+	//non-zero: constant QP, rate control off (H.264/HEVC). The bitrate
+	//fields are ignored; every I/P/B frame is coded with qp_i/qp_p/qp_b
+	char mode_cqp;
+	unsigned int qp_i;
+	unsigned int qp_p;
+	unsigned int qp_b;
+	//HEVC: non-zero selects the High tier of `level` (Main tier otherwise)
+	char level_high_tier;
+	//non-zero: two-pass rate control (constant bitrate mode only)
+	char two_pass_cbr;
+	//nvColorSpace of the raw frames; other than NV_COLORSPACE_UNSET it is
+	//written to the VUI, with full_range selecting full instead of limited range
+	unsigned int colorspace;
+	char full_range;
 } nvEncParam;
 
 //external pitch-linear NV12/P010 dmabuf (e.g. Vulkan export); all planes in
@@ -135,6 +160,8 @@ extern "C" {
 	int nvmpi_decoder_close(nvmpictx* ctx);
 
 	nvmpictx* nvmpi_create_encoder(nvEncParam* param);
+	//size in bytes a packet queued with nvmpi_encoder_qEmptyPacket must hold
+	unsigned long nvmpi_encoder_get_packet_size(nvmpictx* ctx);
 	//add frame to encoder
 	int nvmpi_encoder_put_frame(nvmpictx* ctx, nvFrame* frame);
 	//zero-copy: queue an external dmabuf as the next raw frame (requires
